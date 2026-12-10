@@ -1,2 +1,5 @@
 allowBuilds:
   '@duckdb/node-bindings': true
+  adminforth: true
+minimumReleaseAgeExclude:
+  - adminforth

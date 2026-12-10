@@ -4,6 +4,9 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "homepage": "https://adminforth.dev/docs/tutorial/Plugins/connector-duckdb/",
   "publishConfig": {
     "access": "public"
@@ -15,15 +18,15 @@
   "license": "MIT",
   "description": "DuckDB data source connector for AdminForth",
   "devDependencies": {
-    "@types/node": "latest",
-    "adminforth": "^3.8.0",
-    "semantic-release": "^24.2.1",
+    "@types/node": "^22.20.7",
+    "adminforth": "^4.28.3",
+    "semantic-release": "^25.0.9",
     "semantic-release-slack-bot": "^4.0.2",
-    "typescript": "^5.7.3"
+    "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@duckdb/node-api": "^1.5.5-r.1",
-    "dayjs": "^1.11.21"
+    "@duckdb/node-api": "^1.5.6-r.2",
+    "dayjs": "^1.11.23"
   },
   "release": {
     "plugins": [
@@ -51,6 +54,6 @@
     }
   ],
   "peerDependencies": {
-    "adminforth": "^3.8.0"
+    "adminforth": "^3.8.0 || ^4.7.3"
   }
 }
