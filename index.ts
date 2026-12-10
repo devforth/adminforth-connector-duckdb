@@ -30,6 +30,7 @@ const ARRAY_TYPE_RE = /^(.+)\[(\d*)\]$/;
 const DECIMAL_TYPE_RE = /^(?:DECIMAL|NUMERIC)\((\d+),(\d+)\)$/;
 const DUCKDB_URL_PREFIX_RE = /^duckdb:\/\//;
 const TIMESTAMP_TIMEZONE_SUFFIX_RE = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i;
+const PLACEHOLDER_RE = /\$\?/g;
 const INTEGER_TYPES = new Set([
   'TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT',
   'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT',
@@ -388,9 +389,9 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
   } {
     let sql = filters.subFilters.length ? `WHERE ${this.getFilterString(resource, filters)}` : '';
     const values = filters.subFilters.length ? this.getFilterParams(filters) : [];
-    values.forEach((_, index) => {
-      sql = sql.replace('$?', `$${index + 1}`);
-    });
+    // one pass: a replace per value rescans the whole SQL, quadratic for a large IN list
+    let paramIndex = 0;
+    sql = sql.replace(PLACEHOLDER_RE, () => `$${++paramIndex}`);
     return { sql, nextParameter: values.length + 1, values };
   }
 
