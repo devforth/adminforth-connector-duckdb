@@ -25,7 +25,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@duckdb/node-api": "^1.5.6-r.2",
+    "@duckdb/node-api": "^2.0.1-r.1",
     "dayjs": "^1.11.23"
   },
   "release": {
