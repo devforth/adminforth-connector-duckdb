@@ -7,20 +7,21 @@ import dayjs from 'dayjs';
 import {
   AdminForthBaseConnector,
   AdminForthDataTypes,
-  AdminForthFilterOperators,
   AdminForthSortDirections,
   type AdminForthConfig,
   type AdminForthResource,
   type AdminForthResourceColumn,
   type IAdminForthAndOrFilter,
   type IAdminForthDataSourceConnector,
-  type IAdminForthSingleFilter,
   type IAdminForthSort,
   type IAggregationRule,
   type IGroupByDateTrunc,
   type IGroupByField,
   type IGroupByRule,
+  type SqlDialect,
+  type SqlParamRole,
   checkIfFieldIsInsideResourceColumns,
+  compileSqlFilter,
   dbLogger,
 } from 'adminforth';
 
@@ -30,7 +31,6 @@ const ARRAY_TYPE_RE = /^(.+)\[(\d*)\]$/;
 const DECIMAL_TYPE_RE = /^(?:DECIMAL|NUMERIC)\((\d+),(\d+)\)$/;
 const DUCKDB_URL_PREFIX_RE = /^duckdb:\/\//;
 const TIMESTAMP_TIMEZONE_SUFFIX_RE = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i;
-const PLACEHOLDER_RE = /\$\?/g;
 const INTEGER_TYPES = new Set([
   'TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT',
   'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT',
@@ -44,10 +44,11 @@ const TIMESTAMP_TYPES = new Set([
 const TIME_TYPES = new Set(['TIME', 'TIME WITH TIME ZONE', 'TIMETZ']);
 
 function quoteIdentifier(identifier: string): string {
-  return identifier
-    .split('.')
-    .map((part) => `"${part.replaceAll('"', '""')}"`)
-    .join('.');
+  return `"${identifier.replaceAll('"', '""')}"`;
+}
+
+function quoteTable(table: string): string {
+  return table.split('.').map(quoteIdentifier).join('.');
 }
 
 function tableParts(table: string): { schema: string; name: string } {
@@ -70,6 +71,33 @@ function normalizeBoundValue(value: any): DuckDBValue {
   return value;
 }
 
+function likeOperand(field: string, column: AdminForthResourceColumn): string {
+  return column._underlineType === 'uuid' || column.type === AdminForthDataTypes.JSON || column.isArray?.enabled
+    ? `CAST(${field} AS VARCHAR)`
+    : field;
+}
+
+// A bare placeholder takes the column's DECIMAL(P,S) and rounds the value to S digits. DECIMAL(38, ...) keeps the column's
+// integer digits with the widest scale, and the VARCHAR step keeps a JS number (bound as DOUBLE) at its shortest digits.
+function placeholder(index: number, column: AdminForthResourceColumn & { precision?: number; scale?: number }, role: SqlParamRole): string {
+  const decimal = role === 'item'
+    ? column.isArray?.itemType === AdminForthDataTypes.DECIMAL
+    : role === 'value' && column.type === AdminForthDataTypes.DECIMAL;
+  if (!decimal || column.precision === undefined || column.scale === undefined) {
+    return `$${index + 1}`;
+  }
+  return `CAST(CAST($${index + 1} AS VARCHAR) AS DECIMAL(38, ${Math.max(column.scale, 38 - (column.precision - column.scale))}))`;
+}
+
+const DUCKDB_DIALECT: SqlDialect = {
+  placeholder,
+  quoteIdentifier,
+  like: (field, pattern, column) => `${likeOperand(field, column)} LIKE ${pattern} ESCAPE '\\'`,
+  ilike: (field, pattern, column) => `${likeOperand(field, column)} ILIKE ${pattern} ESCAPE '\\'`,
+  // list_contains types the placeholder as the list item, so '2' matches a BIGINT[]; list_has_any(f, [$1]) fails to bind there
+  containsAny: (field, items) => `(${items.map((item) => `list_contains(${field}, ${item})`).join(' OR ')})`,
+};
+
 function typeMetadata(dataType: string): Partial<AdminForthResourceColumn> & Record<string, any> {
   const normalizedType = dataType.toUpperCase();
   const arrayMatch = normalizedType.match(ARRAY_TYPE_RE);
@@ -91,6 +119,8 @@ function typeMetadata(dataType: string): Partial<AdminForthResourceColumn> & Rec
       },
       _underlineType: 'array',
       _arrayItemUnderlineType: itemMetadata._underlineType,
+      precision: itemMetadata.precision,
+      scale: itemMetadata.scale,
     };
   }
 
@@ -139,21 +169,11 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
 
   declare client: DuckDBConnection;
 
-  OperatorsMap = {
-    [AdminForthFilterOperators.EQ]: '=',
-    [AdminForthFilterOperators.NE]: 'IS DISTINCT FROM',
-    [AdminForthFilterOperators.GT]: '>',
-    [AdminForthFilterOperators.LT]: '<',
-    [AdminForthFilterOperators.GTE]: '>=',
-    [AdminForthFilterOperators.LTE]: '<=',
-    [AdminForthFilterOperators.LIKE]: 'LIKE',
-    [AdminForthFilterOperators.ILIKE]: 'ILIKE',
-    [AdminForthFilterOperators.IN]: 'IN',
-    [AdminForthFilterOperators.NIN]: 'NOT IN',
-    [AdminForthFilterOperators.AND]: 'AND',
-    [AdminForthFilterOperators.OR]: 'OR',
-    [AdminForthFilterOperators.IS_EMPTY]: 'IS NULL',
-    [AdminForthFilterOperators.IS_NOT_EMPTY]: 'IS NOT NULL',
+  filterCapabilities = {
+    contract: 1 as const,
+    insecureRawSQL: true,
+    rightField: true,
+    arrayMembership: true,
   };
 
   SortDirectionsMap = {
@@ -217,7 +237,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
       WHERE c.table_schema = $1 AND c.table_name = $2
       ORDER BY c.ordinal_position
     `, [schema, name]);
-    const sampleRows = await this.rows(`SELECT * FROM ${quoteIdentifier(tableName)} LIMIT 1`);
+    const sampleRows = await this.rows(`SELECT * FROM ${quoteTable(tableName)} LIMIT 1`);
     const sampleRow = sampleRows[0] ?? {};
     return columns.map((column) => ({
       name: column.column_name,
@@ -312,87 +332,13 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     return value;
   }
 
-  getFilterString(
-    resource: AdminForthResource,
-    filter: IAdminForthSingleFilter | IAdminForthAndOrFilter,
-  ): string {
-    const singleFilter = filter as IAdminForthSingleFilter;
-    if (singleFilter.field) {
-      const operator = this.OperatorsMap[filter.operator as keyof typeof this.OperatorsMap];
-      const field = quoteIdentifier(singleFilter.field);
-      if (singleFilter.rightField) {
-        return `${field} ${operator} ${quoteIdentifier(singleFilter.rightField)}`;
-      }
-      if (filter.operator === AdminForthFilterOperators.IS_EMPTY || filter.operator === AdminForthFilterOperators.IS_NOT_EMPTY) {
-        return `${field} ${operator}`;
-      }
-      if (filter.operator === AdminForthFilterOperators.EQ && filter.value === null) {
-        return `${field} IS NULL`;
-      }
-
-      let comparedField = field;
-      const fieldData = resource.dataSourceColumns.find((column) => column.name === singleFilter.field);
-      const isTextFilter = filter.operator === AdminForthFilterOperators.LIKE
-        || filter.operator === AdminForthFilterOperators.ILIKE;
-      if (isTextFilter && (
-        fieldData?._underlineType === 'uuid'
-        || fieldData?.type === AdminForthDataTypes.JSON
-        || fieldData?.isArray?.enabled
-      )
-      ) {
-        comparedField = `CAST(${field} AS VARCHAR)`;
-      }
-      if (filter.operator === AdminForthFilterOperators.IN || filter.operator === AdminForthFilterOperators.NIN) {
-        return `${comparedField} ${operator} (${filter.value.map(() => '$?').join(', ')})`;
-      }
-      return `${comparedField} ${operator} $?`;
-    }
-    if (singleFilter.insecureRawSQL) {
-      return singleFilter.insecureRawSQL;
-    }
-    const compoundFilter = filter as IAdminForthAndOrFilter;
-    return compoundFilter.subFilters
-      .map((subFilter) => {
-        const sql = this.getFilterString(resource, subFilter);
-        return (subFilter as IAdminForthAndOrFilter).subFilters ? `(${sql})` : sql;
-      })
-      .join(` ${this.OperatorsMap[compoundFilter.operator]} `);
-  }
-
-  getFilterParams(filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): DuckDBValue[] {
-    const singleFilter = filter as IAdminForthSingleFilter;
-    if (singleFilter.field) {
-      if (singleFilter.rightField
-        || filter.operator === AdminForthFilterOperators.IS_EMPTY
-        || filter.operator === AdminForthFilterOperators.IS_NOT_EMPTY
-        || (filter.operator === AdminForthFilterOperators.EQ && filter.value === null)) {
-        return [];
-      }
-      if (filter.operator === AdminForthFilterOperators.LIKE || filter.operator === AdminForthFilterOperators.ILIKE) {
-        return [`%${filter.value}%`];
-      }
-      if (filter.operator === AdminForthFilterOperators.IN || filter.operator === AdminForthFilterOperators.NIN) {
-        return filter.value.map(normalizeBoundValue);
-      }
-      return [normalizeBoundValue(singleFilter.value)];
-    }
-    if (singleFilter.insecureRawSQL) {
-      return [];
-    }
-    return (filter as IAdminForthAndOrFilter).subFilters.flatMap((subFilter) => this.getFilterParams(subFilter));
-  }
-
   whereClauseAndValues(resource: AdminForthResource, filters: IAdminForthAndOrFilter): {
     sql: string;
     nextParameter: number;
     values: DuckDBValue[];
   } {
-    let sql = filters.subFilters.length ? `WHERE ${this.getFilterString(resource, filters)}` : '';
-    const values = filters.subFilters.length ? this.getFilterParams(filters) : [];
-    // one pass: a replace per value rescans the whole SQL, quadratic for a large IN list
-    let paramIndex = 0;
-    sql = sql.replace(PLACEHOLDER_RE, () => `$${++paramIndex}`);
-    return { sql, nextParameter: values.length + 1, values };
+    const { sql, params } = compileSqlFilter(filters, resource, DUCKDB_DIALECT);
+    return { sql: `WHERE ${sql}`, nextParameter: params.length + 1, values: params.map(normalizeBoundValue) };
   }
 
   async getAggregateWithOriginalTypes({ resource, filters, aggregations, groupBy }: {
@@ -439,7 +385,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     }
 
     const { sql: where, values } = this.whereClauseAndValues(resource, filters);
-    let sql = `SELECT ${selectParts.join(', ')} FROM ${quoteIdentifier(resource.table)} ${where}`;
+    let sql = `SELECT ${selectParts.join(', ')} FROM ${quoteTable(resource.table)} ${where}`;
     if (groupExpressions.length) {
       sql += ` GROUP BY ${groupExpressions.join(', ')} ORDER BY ${groupExpressions.join(', ')} ASC`;
     }
@@ -467,7 +413,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     const orderBy = sort.length
       ? `ORDER BY ${sort.map((item) => `${quoteIdentifier(item.field)} ${this.SortDirectionsMap[item.direction]}`).join(', ')}`
       : '';
-    const sql = `SELECT ${selectedColumns} FROM ${quoteIdentifier(resource.table)} ${where} ${orderBy} LIMIT $${nextParameter} OFFSET $${nextParameter + 1}`;
+    const sql = `SELECT ${selectedColumns} FROM ${quoteTable(resource.table)} ${where} ${orderBy} LIMIT $${nextParameter} OFFSET $${nextParameter + 1}`;
     const params = [...values, limit, offset];
     dbLogger.trace(`🪲📜 DUCKDB Q: ${sql}, params: ${JSON.stringify(params)}`);
     return this.rows(sql, params);
@@ -486,7 +432,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
       normalizedFilters = validation.normalizedFilters as IAdminForthAndOrFilter;
     }
     const { sql: where, values } = this.whereClauseAndValues(resource, normalizedFilters);
-    const sql = `SELECT COUNT(*) AS count FROM ${quoteIdentifier(resource.table)} ${where}`;
+    const sql = `SELECT COUNT(*) AS count FROM ${quoteTable(resource.table)} ${where}`;
     dbLogger.trace(`🪲📜 DUCKDB Q: ${sql}, params: ${JSON.stringify(values)}`);
     const rows = await this.rows(sql, values);
     return Number(rows[0].count);
@@ -507,7 +453,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
       `MIN(${quoteIdentifier(column.name)}) AS ${quoteIdentifier(`min_${index}`)}`,
       `MAX(${quoteIdentifier(column.name)}) AS ${quoteIdentifier(`max_${index}`)}`,
     ]).join(', ');
-    const rows = await this.rows(`SELECT ${select} FROM ${quoteIdentifier(resource.table)}`);
+    const rows = await this.rows(`SELECT ${select} FROM ${quoteTable(resource.table)}`);
     columns.forEach((column, index) => {
       result[column.name] = {
         min: rows[0][`min_${index}`],
@@ -528,7 +474,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     const insert = columnNames.length
       ? `(${columnNames.map(quoteIdentifier).join(', ')}) VALUES (${columnNames.map((_, index) => `$${index + 1}`).join(', ')})`
       : 'DEFAULT VALUES';
-    const sql = `INSERT INTO ${quoteIdentifier(resource.table)} ${insert} RETURNING ${quoteIdentifier(primaryKey)}`;
+    const sql = `INSERT INTO ${quoteTable(resource.table)} ${insert} RETURNING ${quoteIdentifier(primaryKey)}`;
     dbLogger.trace(`🪲📜 DUCKDB Q: ${sql}, params: ${JSON.stringify(values)}`);
     const rows = await this.rows(sql, values);
     return String(rows[0][primaryKey]);
@@ -544,7 +490,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     const values = columns.map((column) => normalizeBoundValue(newValues[column]));
     values.push(normalizeBoundValue(recordId));
     const assignments = columns.map((column, index) => `${quoteIdentifier(column)} = $${index + 1}`).join(', ');
-    const sql = `UPDATE ${quoteIdentifier(resource.table)} SET ${assignments} WHERE ${quoteIdentifier(this.getPrimaryKey(resource))} = $${values.length}`;
+    const sql = `UPDATE ${quoteTable(resource.table)} SET ${assignments} WHERE ${quoteIdentifier(this.getPrimaryKey(resource))} = $${values.length}`;
     dbLogger.trace(`🪲📜 DUCKDB Q: ${sql}, params: ${JSON.stringify(values)}`);
     await this.client.run(sql, values);
   }
@@ -553,7 +499,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     resource: AdminForthResource;
     recordId: any;
   }): Promise<boolean> {
-    const sql = `DELETE FROM ${quoteIdentifier(resource.table)} WHERE ${quoteIdentifier(this.getPrimaryKey(resource))} = $1`;
+    const sql = `DELETE FROM ${quoteTable(resource.table)} WHERE ${quoteIdentifier(this.getPrimaryKey(resource))} = $1`;
     dbLogger.trace(`🪲📜 DUCKDB Q: ${sql}, params: ${JSON.stringify([recordId])}`);
     const result = await this.client.run(sql, [normalizeBoundValue(recordId)]);
     return result.rowsChanged > 0;
@@ -567,7 +513,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
       return 0;
     }
     const placeholders = recordIds.map((_, index) => `$${index + 1}`).join(', ');
-    const sql = `DELETE FROM ${quoteIdentifier(resource.table)} WHERE ${quoteIdentifier(this.getPrimaryKey(resource))} IN (${placeholders})`;
+    const sql = `DELETE FROM ${quoteTable(resource.table)} WHERE ${quoteIdentifier(this.getPrimaryKey(resource))} IN (${placeholders})`;
     const values = recordIds.map(normalizeBoundValue);
     dbLogger.trace(`🪲📜 DUCKDB Q: ${sql}, params: ${JSON.stringify(values)}`);
     const result = await this.client.run(sql, values);
