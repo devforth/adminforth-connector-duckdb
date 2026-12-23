@@ -331,15 +331,9 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
       }
 
       let comparedField = field;
-      const fieldData = resource.dataSourceColumns.find((column) => column.name === singleFilter.field);
       const isTextFilter = filter.operator === AdminForthFilterOperators.LIKE
         || filter.operator === AdminForthFilterOperators.ILIKE;
-      if (isTextFilter && (
-        fieldData?._underlineType === 'uuid'
-        || fieldData?.type === AdminForthDataTypes.JSON
-        || fieldData?.isArray?.enabled
-      )
-      ) {
+      if (isTextFilter) {
         comparedField = `CAST(${field} AS VARCHAR)`;
       }
       if (filter.operator === AdminForthFilterOperators.IN || filter.operator === AdminForthFilterOperators.NIN) {
@@ -414,7 +408,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
         const timezone = rule.timezone ?? 'UTC';
         const isTimestampWithTimezone = column?._underlineType === 'timestamp with time zone'
           || column?._underlineType === 'timestamptz';
-        const localizedField = isTimestampWithTimezone
+        const localizedField = column?._underlineType === 'date' ? field : isTimestampWithTimezone
           ? `TIMEZONE('${timezone}', ${field})`
           : `TIMEZONE('${timezone}', TIMEZONE('UTC', ${field}))`;
         expression = `CAST(DATE_TRUNC('${rule.truncation}', ${localizedField}) AS DATE)`;
