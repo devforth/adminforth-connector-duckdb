@@ -221,7 +221,6 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     const sampleRow = sampleRows[0] ?? {};
     return columns.map((column) => ({
       name: column.column_name,
-      type: column.data_type,
       isPrimaryKey: column.is_primary_key,
       sampleValue: sampleRow[column.column_name],
     }));
