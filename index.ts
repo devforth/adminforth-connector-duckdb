@@ -23,6 +23,7 @@ import {
   checkIfFieldIsInsideResourceColumns,
   dbLogger,
 } from 'adminforth';
+import type { SqlDialect } from 'adminforth';
 
 type DuckDBRow = Record<string, any>;
 
@@ -134,7 +135,21 @@ function typeMetadata(dataType: string): Partial<AdminForthResourceColumn> & Rec
   return { type: AdminForthDataTypes.STRING, _underlineType: normalizedType.toLowerCase() };
 }
 
+const strictDialect: SqlDialect = {
+  placeholder: (index) => `$${index + 1}`,
+  quoteIdentifier,
+  like: (field, pattern) => `CAST(${field} AS VARCHAR) COLLATE "C" LIKE ${pattern()} ESCAPE '\\'`,
+  ilike: (field, pattern) => `CAST(${field} AS VARCHAR) ILIKE ${pattern()} ESCAPE '\\'`,
+  containsAny: (field, items, column: AdminForthResourceColumn & { _baseTypeDebug?: string }, bind) => {
+    const nativeType = column._underlineType === 'array' && column._baseTypeDebug?.replace(/\d*\]$/, ']');
+    const list = nativeType ? field : `TRY_CAST(TRY_CAST(${field} AS JSON) AS JSON[])`;
+    return `COALESCE(list_has_any(${list}, TRY_CAST(CAST(${bind(JSON.stringify(items))} AS JSON) AS ${nativeType || 'JSON[]'})), false)`;
+  },
+};
+
 class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
+  supportsStrictFilters = true;
+
   private instance?: DuckDBInstance;
 
   declare client: DuckDBConnection;
@@ -380,6 +395,10 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     nextParameter: number;
     values: DuckDBValue[];
   } {
+    if (this.strictFilters) {
+      const { sql, params } = this.compileSqlFilter(filters, resource, strictDialect);
+      return { sql: `WHERE ${sql}`, nextParameter: params.length + 1, values: params.map(normalizeBoundValue) };
+    }
     let sql = filters.subFilters.length ? `WHERE ${this.getFilterString(resource, filters)}` : '';
     const values = filters.subFilters.length ? this.getFilterParams(filters) : [];
     // one pass: a replace per value rescans the whole SQL, quadratic for a large IN list
