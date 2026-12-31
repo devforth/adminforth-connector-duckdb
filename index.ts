@@ -323,6 +323,10 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     if (field.isArray?.enabled || field.type === AdminForthDataTypes.JSON) {
       return typeof value === 'string' ? value : JSON.stringify(value);
     }
+    if (field._underlineType === 'varchar' && ['number', 'boolean'].includes(typeof value)) {
+      // DuckDB casts the stored texts to the type of the value and fails on the first other text
+      return String(value);
+    }
     return value;
   }
 
@@ -344,9 +348,27 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
         return `${field} IS NULL`;
       }
 
-      let comparedField = field;
       const isTextFilter = filter.operator === AdminForthFilterOperators.LIKE
         || filter.operator === AdminForthFilterOperators.ILIKE;
+      const { value } = singleFilter;
+      const column = resource.dataSourceColumns.find((item) => item.name === singleFilter.field);
+      if (column?.isArray?.enabled && value !== null && !isTextFilter) {
+        const list = column._underlineType === 'array' ? field : `TRY_CAST(TRY_CAST(${field} AS JSON) AS VARCHAR[])`;
+        // one value is an item of the list, setFieldValue writes a whole list as '[...]'
+        const isItem = (item: any) => item !== null && !String(item).startsWith('[');
+        if (filter.operator === AdminForthFilterOperators.IN || filter.operator === AdminForthFilterOperators.NIN) {
+          const anyOf = value.map((item: any) => isItem(item) ? `list_contains(${list}, $?)` : `${field} = $?`).join(' OR ');
+          return filter.operator === AdminForthFilterOperators.IN ? `(${anyOf})` : `NOT (${anyOf})`;
+        }
+        if (isItem(value) && filter.operator === AdminForthFilterOperators.EQ) {
+          return `list_contains(${list}, $?)`;
+        }
+        if (isItem(value) && filter.operator === AdminForthFilterOperators.NE) {
+          return `list_contains(${list}, $?) IS NOT TRUE`;
+        }
+      }
+
+      let comparedField = field;
       if (isTextFilter) {
         comparedField = `CAST(${field} AS VARCHAR)`;
       }
