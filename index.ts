@@ -71,6 +71,15 @@ function normalizeBoundValue(value: any): DuckDBValue {
   return value;
 }
 
+function isJsonText(value: any): boolean {
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function typeMetadata(dataType: string): Partial<AdminForthResourceColumn> & Record<string, any> {
   const normalizedType = dataType.toUpperCase();
   const arrayMatch = normalizedType.match(ARRAY_TYPE_RE);
@@ -136,7 +145,8 @@ function typeMetadata(dataType: string): Partial<AdminForthResourceColumn> & Rec
 }
 
 const strictDialect: SqlDialect = {
-  placeholder: (index) => `$${index + 1}`,
+  // a number is bound as DOUBLE, where the FLOAT 0.1 is not 0.1
+  placeholder: (index, column, role) => `$${index + 1}${role === 'value' && column._underlineType === 'float' ? '::FLOAT' : ''}`,
   quoteIdentifier,
   like: (field, pattern) => `CAST(${field} AS VARCHAR) COLLATE "C" LIKE ${pattern()} ESCAPE '\\'`,
   ilike: (field, pattern) => `CAST(${field} AS VARCHAR) ILIKE ${pattern()} ESCAPE '\\'`,
@@ -310,6 +320,14 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     if (field.type === AdminForthDataTypes.JSON && typeof value === 'string') {
       return JSON.parse(value);
     }
+    if (field.enum && INTEGER_TYPES.has(String((field as any)._baseTypeDebug).replace('[]', ''))) {
+      // the enum of the config can hold numbers or texts
+      const toEnumValue = (item: any) => field.enum!.find((option) => String(option.value) === String(item))?.value ?? item;
+      return Array.isArray(value) ? value.map(toEnumValue) : toEnumValue(value);
+    }
+    if (field._underlineType?.startsWith('map(') && Array.isArray(value) && value.every((entry) => typeof entry.key !== 'object')) {
+      return Object.fromEntries(value.map((entry) => [entry.key, entry.value]));
+    }
     return value;
   }
 
@@ -368,14 +386,15 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
         }
       }
 
+      const placeholder = column?._underlineType === 'float' && !isTextFilter ? '$?::FLOAT' : '$?';
       let comparedField = field;
       if (isTextFilter) {
         comparedField = `CAST(${field} AS VARCHAR)`;
       }
       if (filter.operator === AdminForthFilterOperators.IN || filter.operator === AdminForthFilterOperators.NIN) {
-        return `${comparedField} ${operator} (${filter.value.map(() => '$?').join(', ')})`;
+        return `${comparedField} ${operator} (${filter.value.map(() => placeholder).join(', ')})`;
       }
-      return `${comparedField} ${operator} $?`;
+      return `${comparedField} ${operator} ${placeholder}`;
     }
     if (singleFilter.insecureRawSQL) {
       return singleFilter.insecureRawSQL;
@@ -551,6 +570,12 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     return result;
   }
 
+  // DuckDB casts JSON text to a STRUCT by itself, but to a MAP only through the JSON type
+  private valuePlaceholder(resource: AdminForthResource, columnName: string, value: any, index: number): string {
+    const column = resource.dataSourceColumns.find((item) => item.name === columnName);
+    return column?._underlineType?.startsWith('map(') && isJsonText(value) ? `CAST($${index + 1} AS JSON)` : `$${index + 1}`;
+  }
+
   async createRecordOriginalValues({ resource, record }: {
     resource: AdminForthResource;
     record: Record<string, any>;
@@ -560,7 +585,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     this.validateColumnNames(resource, columnNames);
     const values = columnNames.map((columnName) => normalizeBoundValue(record[columnName]));
     const insert = columnNames.length
-      ? `(${columnNames.map(quoteIdentifier).join(', ')}) VALUES (${columnNames.map((_, index) => `$${index + 1}`).join(', ')})`
+      ? `(${columnNames.map(quoteIdentifier).join(', ')}) VALUES (${columnNames.map((columnName, index) => this.valuePlaceholder(resource, columnName, values[index], index)).join(', ')})`
       : 'DEFAULT VALUES';
     const sql = `INSERT INTO ${quoteIdentifier(resource.table)} ${insert} RETURNING ${quoteIdentifier(primaryKey)}`;
     dbLogger.trace(`🪲📜 DUCKDB Q: ${sql}, params: ${JSON.stringify(values)}`);
@@ -577,7 +602,7 @@ class DuckDBConnector extends AdminForthBaseConnector implements IAdminForthData
     this.validateColumnNames(resource, columns);
     const values = columns.map((column) => normalizeBoundValue(newValues[column]));
     values.push(normalizeBoundValue(recordId));
-    const assignments = columns.map((column, index) => `${quoteIdentifier(column)} = $${index + 1}`).join(', ');
+    const assignments = columns.map((column, index) => `${quoteIdentifier(column)} = ${this.valuePlaceholder(resource, column, values[index], index)}`).join(', ');
     const sql = `UPDATE ${quoteIdentifier(resource.table)} SET ${assignments} WHERE ${quoteIdentifier(this.getPrimaryKey(resource))} = $${values.length}`;
     dbLogger.trace(`🪲📜 DUCKDB Q: ${sql}, params: ${JSON.stringify(values)}`);
     await this.client.run(sql, values);
